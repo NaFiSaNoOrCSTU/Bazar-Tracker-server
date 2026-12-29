@@ -1,0 +1,34 @@
+[
+  {
+    "id": 1,
+    "slug": "miniket-chal",
+    "nameBn": "মিনিকেট চাল",
+    "category": "chal",
+    "categoryNameBn": "চাল",
+    "categoryIcon": "🍚",
+    "unit": "kg",
+    "image": "🍚",
+    "today": 78,
+    "yesterday": 75,
+    "lastWeek": 74,
+    "lastMonth": 72,
+    "change": {
+      "dir": "up",
+      "pct": 4
+    },
+    "markets": [
+      {
+        "market": "কারওয়ান বাজার",
+        "division": "ঢাকা",
+        "min": 76,
+        "max": 80
+      },
+      {
+        "market": "রিয়াজউদ্দিন বাজার",
+        "division": "চট্টগ্রাম",
+        "min": 75,
+        "max": 79
+      }
+    ]
+  }
+]
