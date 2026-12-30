@@ -19,7 +19,9 @@ app.use(
       if (!origin || allowedOrigins.includes(origin)) {
         return callback(null, true);
       }
-      return callback(new Error("Not allowed by CORS"));
+      const err = new Error("Not allowed by CORS");
+      err.statusCode = 403;
+      return callback(err);
     },
     credentials: true,
   })
@@ -50,33 +52,58 @@ async function getDb() {
 
   if (!indexesEnsured) {
     const products = db.collection("products");
-    await Promise.all([
-      products.createIndex({ id: 1 }, { unique: true }),
-      products.createIndex({ slug: 1 }, { unique: true }),
-      products.createIndex({ category: 1 }),
-    ]).catch((err) => {
+    try {
+      await Promise.all([
+        products.createIndex({ id: 1 }, { unique: true }),
+        products.createIndex({ slug: 1 }, { unique: true }),
+        products.createIndex({ category: 1 }),
+      ]);
+      indexesEnsured = true;
+    } catch (err) {
       console.warn("Index setup warning:", err.message);
-    });
-    indexesEnsured = true;
+    }
   }
 
   return db;
 }
 
 let jwks = null;
+let jwtOrigin = null;
 
-function getJwks() {
+function getJwtConfig() {
   if (!jwks) {
     const jwksUrl = process.env.JWKS_URL;
     if (!jwksUrl) {
-      throw new Error("JWKS_URL is not configured in environment");
+      const err = new Error("JWKS_URL is not configured in environment");
+      err.statusCode = 503;
+      throw err;
     }
-    jwks = createRemoteJWKSet(new URL(jwksUrl));
+    let parsedUrl;
+    try {
+      parsedUrl = new URL(jwksUrl);
+    } catch {
+      const err = new Error("JWKS_URL is not a valid URL");
+      err.statusCode = 503;
+      throw err;
+    }
+    jwks = createRemoteJWKSet(parsedUrl);
+    jwtOrigin = parsedUrl.origin;
   }
-  return jwks;
+  return {
+    jwks,
+    issuer: process.env.JWT_ISSUER || jwtOrigin,
+    audience: process.env.JWT_AUDIENCE || jwtOrigin,
+  };
 }
 
 export async function verifyJWT(req, res, next) {
+  let jwtConfig;
+  try {
+    jwtConfig = getJwtConfig();
+  } catch (err) {
+    return next(err);
+  }
+
   try {
     const authHeader = req.headers.authorization || "";
     if (!authHeader.startsWith("Bearer ")) {
@@ -86,7 +113,10 @@ export async function verifyJWT(req, res, next) {
     }
 
     const token = authHeader.slice(7).trim();
-    const { payload } = await jwtVerify(token, getJwks());
+    const { payload } = await jwtVerify(token, jwtConfig.jwks, {
+      issuer: jwtConfig.issuer,
+      audience: jwtConfig.audience,
+    });
     req.user = payload;
     next();
   } catch {
@@ -131,21 +161,64 @@ function computeChange(today, yesterday) {
   return { dir, pct };
 }
 
+const SLUG_REGEX = /^[a-z0-9]+(?:[-_][a-z0-9]+)*$/;
+
+function isSafeImageValue(value) {
+  if (!value) return true;
+  if (/^[a-z][a-z0-9+.-]*:/i.test(value)) {
+    return /^https?:\/\//i.test(value);
+  }
+  return true;
+}
+
 function sanitizeMarkets(rawMarkets) {
   if (!Array.isArray(rawMarkets)) return [];
 
-  return rawMarkets
-    .filter((m) => m && typeof m === "object" && String(m.market || "").trim())
-    .map((m) => {
-      const min = Number(m.min);
-      const max = Number(m.max);
-      return {
-        market: String(m.market).trim(),
-        division: String(m.division || "ঢাকা").trim(),
-        min: Number.isFinite(min) ? min : 0,
-        max: Number.isFinite(max) ? max : Number.isFinite(min) ? min : 0,
-      };
+  const sanitized = [];
+  for (let i = 0; i < rawMarkets.length; i++) {
+    const m = rawMarkets[i];
+    if (!m || typeof m !== "object") continue;
+
+    const market = String(m.market || "").trim();
+    if (!market) continue;
+
+    const min = Number(m.min);
+    const hasMax = m.max !== undefined && m.max !== "" && m.max !== null;
+    const max = hasMax ? Number(m.max) : min;
+
+    if (!Number.isFinite(min) || min < 0) {
+      const err = new Error(
+        `Market "${market}" has invalid min price (must be a non-negative number)`
+      );
+      err.statusCode = 400;
+      throw err;
+    }
+
+    if (!Number.isFinite(max) || max < 0) {
+      const err = new Error(
+        `Market "${market}" has invalid max price (must be a non-negative number)`
+      );
+      err.statusCode = 400;
+      throw err;
+    }
+
+    if (min > max) {
+      const err = new Error(
+        `Market "${market}" min price cannot be greater than max price`
+      );
+      err.statusCode = 400;
+      throw err;
+    }
+
+    sanitized.push({
+      market,
+      division: String(m.division || "ঢাকা").trim(),
+      min,
+      max,
     });
+  }
+
+  return sanitized;
 }
 
 function buildProductPayload(input, existing = null) {
@@ -189,6 +262,22 @@ function buildProductPayload(input, existing = null) {
     throw err;
   }
 
+  if (!SLUG_REGEX.test(slug)) {
+    const err = new Error(
+      "slug must use lowercase letters, numbers, hyphens, or underscores only"
+    );
+    err.statusCode = 400;
+    throw err;
+  }
+
+  if (!isSafeImageValue(image)) {
+    const err = new Error(
+      "image must be an emoji/text label or a valid http(s) URL"
+    );
+    err.statusCode = 400;
+    throw err;
+  }
+
   if (!Number.isFinite(today) || today < 0) {
     const err = new Error("today must be a valid non-negative number");
     err.statusCode = 400;
@@ -219,23 +308,41 @@ function buildProductPayload(input, existing = null) {
     updatedAt: new Date(),
   };
 
-  const lastWeek =
-    input.lastWeek !== undefined && input.lastWeek !== ""
-      ? Number(input.lastWeek)
-      : existing?.lastWeek;
-  if (Number.isFinite(lastWeek) && lastWeek >= 0) {
-    doc.lastWeek = lastWeek;
+  const unset = {};
+
+  if (Object.prototype.hasOwnProperty.call(input, "lastWeek")) {
+    if (input.lastWeek === null || input.lastWeek === "") {
+      if (existing) unset.lastWeek = "";
+    } else {
+      const lastWeek = Number(input.lastWeek);
+      if (!Number.isFinite(lastWeek) || lastWeek < 0) {
+        const err = new Error("lastWeek must be a valid non-negative number");
+        err.statusCode = 400;
+        throw err;
+      }
+      doc.lastWeek = lastWeek;
+    }
+  } else if (Number.isFinite(existing?.lastWeek) && existing.lastWeek >= 0) {
+    doc.lastWeek = existing.lastWeek;
   }
 
-  const lastMonth =
-    input.lastMonth !== undefined && input.lastMonth !== ""
-      ? Number(input.lastMonth)
-      : existing?.lastMonth;
-  if (Number.isFinite(lastMonth) && lastMonth >= 0) {
-    doc.lastMonth = lastMonth;
+  if (Object.prototype.hasOwnProperty.call(input, "lastMonth")) {
+    if (input.lastMonth === null || input.lastMonth === "") {
+      if (existing) unset.lastMonth = "";
+    } else {
+      const lastMonth = Number(input.lastMonth);
+      if (!Number.isFinite(lastMonth) || lastMonth < 0) {
+        const err = new Error("lastMonth must be a valid non-negative number");
+        err.statusCode = 400;
+        throw err;
+      }
+      doc.lastMonth = lastMonth;
+    }
+  } else if (Number.isFinite(existing?.lastMonth) && existing.lastMonth >= 0) {
+    doc.lastMonth = existing.lastMonth;
   }
 
-  return doc;
+  return { doc, unset };
 }
 
 async function getNextId(collection) {
@@ -327,7 +434,7 @@ app.post("/api/products", verifyJWT, verifyAdmin, async (req, res, next) => {
     const db = await getDb();
     const productsCollection = db.collection("products");
 
-    const payload = buildProductPayload(req.body || {});
+    const { doc: payload } = buildProductPayload(req.body || {});
     const requestedId = Number(req.body?.id);
     const id =
       Number.isInteger(requestedId) && requestedId > 0
@@ -383,40 +490,95 @@ app.post(
       const db = await getDb();
       const productsCollection = db.collection("products");
 
-      let nextId = await getNextId(productsCollection);
+      const candidateSlugs = items
+        .map((raw) => String(raw?.slug || "").trim().toLowerCase())
+        .filter(Boolean);
+      const requestedIds = items
+        .map((raw) => Number(raw?.id))
+        .filter((id) => Number.isInteger(id) && id > 0);
+
+      const [existingDocs, conflictingIdDocs, latestId] = await Promise.all([
+        productsCollection
+          .find({ slug: { $in: candidateSlugs } }, { projection: { _id: 0 } })
+          .toArray(),
+        requestedIds.length > 0
+          ? productsCollection
+              .find({ id: { $in: requestedIds } }, { projection: { id: 1, slug: 1, _id: 0 } })
+              .toArray()
+          : Promise.resolve([]),
+        getNextId(productsCollection),
+      ]);
+
+      const existingBySlug = new Map(existingDocs.map((d) => [d.slug, d]));
+      const existingById = new Map(conflictingIdDocs.map((d) => [d.id, d.slug]));
+
+      let nextId = latestId;
+      for (const id of requestedIds) {
+        if (id >= nextId) nextId = id + 1;
+      }
+
+      const seenSlugs = new Set();
+      const seenIds = new Set();
       const ops = [];
 
       for (let i = 0; i < items.length; i++) {
         const raw = items[i];
-        let payload;
+        const rawSlug = String(raw?.slug || "").trim().toLowerCase();
+        const existing = rawSlug ? existingBySlug.get(rawSlug) || null : null;
+
+        let built;
         try {
-          payload = buildProductPayload(raw || {});
+          built = buildProductPayload(raw || {}, existing);
         } catch (err) {
           return res.status(400).json({
             message: `Invalid item at index ${i}: ${err.message}`,
           });
         }
 
-        const existingBySlug = await productsCollection.findOne(
-          { slug: payload.slug },
-          { projection: { id: 1 } }
-        );
+        const { doc: payload, unset } = built;
+
+        if (seenSlugs.has(payload.slug)) {
+          return res.status(400).json({
+            message: `Duplicate slug "${payload.slug}" in bulk payload (index ${i})`,
+          });
+        }
+        seenSlugs.add(payload.slug);
 
         const requestedId = Number(raw?.id);
-        const id = existingBySlug
-          ? existingBySlug.id
-          : Number.isInteger(requestedId) && requestedId > 0
-            ? requestedId
-            : nextId++;
-
-        if (id >= nextId) {
-          nextId = id + 1;
+        let id;
+        if (existing) {
+          id = existing.id;
+        } else if (Number.isInteger(requestedId) && requestedId > 0) {
+          const ownerSlug = existingById.get(requestedId);
+          if (ownerSlug && ownerSlug !== payload.slug) {
+            return res.status(409).json({
+              message: `Item at index ${i}: id ${requestedId} is already used by "${ownerSlug}"`,
+            });
+          }
+          id = requestedId;
+        } else {
+          while (seenIds.has(nextId) || existingById.has(nextId)) {
+            nextId++;
+          }
+          id = nextId++;
         }
+
+        if (seenIds.has(id)) {
+          return res.status(400).json({
+            message: `Duplicate id ${id} in bulk payload (index ${i})`,
+          });
+        }
+        seenIds.add(id);
+
+        const update =
+          Object.keys(unset).length > 0
+            ? { $set: { id, ...payload }, $unset: unset }
+            : { $set: { id, ...payload } };
 
         ops.push({
           updateOne: {
             filter: { slug: payload.slug },
-            update: { $set: { id, ...payload } },
+            update,
             upsert: true,
           },
         });
@@ -452,7 +614,10 @@ app.patch(
         return res.status(404).json({ message: "Product not found" });
       }
 
-      const payload = buildProductPayload(req.body || {}, existing);
+      const { doc: payload, unset } = buildProductPayload(
+        req.body || {},
+        existing
+      );
 
       if (payload.slug !== existing.slug) {
         const slugTaken = await productsCollection.findOne({
@@ -466,7 +631,12 @@ app.patch(
         }
       }
 
-      await productsCollection.updateOne({ id: existing.id }, { $set: payload });
+      const update =
+        Object.keys(unset).length > 0
+          ? { $set: payload, $unset: unset }
+          : { $set: payload };
+
+      await productsCollection.updateOne({ id: existing.id }, update);
 
       res.json({ id: existing.id, ...payload });
     } catch (err) {

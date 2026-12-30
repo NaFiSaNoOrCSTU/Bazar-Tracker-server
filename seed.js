@@ -11,6 +11,60 @@ if (!uri) {
   process.exit(1);
 }
 
+function computeChange(today, yesterday) {
+  const t = Number(today);
+  const y = Number(yesterday);
+
+  if (!Number.isFinite(t) || !Number.isFinite(y) || y <= 0) {
+    return { dir: "flat", pct: 0 };
+  }
+
+  const diff = t - y;
+  const pct = Number(((Math.abs(diff) / y) * 100).toFixed(2));
+  const dir = diff > 0 ? "up" : diff < 0 ? "down" : "flat";
+  return { dir, pct };
+}
+
+function normalizeProduct(item, index) {
+  if (!item || typeof item !== "object") {
+    throw new Error(`Invalid product object at index ${index}`);
+  }
+
+  const nameBn = String(item.nameBn || "").trim();
+  const slug = String(item.slug || "").trim().toLowerCase();
+  const category = String(item.category || "").trim().toLowerCase();
+  const today = Number(item.today);
+  const yesterday =
+    item.yesterday !== undefined ? Number(item.yesterday) : today;
+
+  if (!nameBn || !slug || !category) {
+    throw new Error(
+      `Product at index ${index} requires nameBn, slug, and category`
+    );
+  }
+
+  if (!/^[a-z0-9]+(?:[-_][a-z0-9]+)*$/.test(slug)) {
+    throw new Error(`Product at index ${index} has invalid slug "${slug}"`);
+  }
+
+  if (!Number.isFinite(today) || today < 0 || !Number.isFinite(yesterday) || yesterday < 0) {
+    throw new Error(
+      `Product "${slug}" must have valid non-negative today and yesterday prices`
+    );
+  }
+
+  return {
+    ...item,
+    slug,
+    nameBn,
+    category,
+    today,
+    yesterday,
+    change: computeChange(today, yesterday),
+    updatedAt: new Date(),
+  };
+}
+
 function loadProductsFromFile() {
   const fileArgIndex = process.argv.indexOf("--file");
   const targetFile =
@@ -33,7 +87,15 @@ function loadProductsFromFile() {
     throw new Error("Seed JSON file must contain an array of products");
   }
 
-  return parsed.map((item) => ({ ...item, updatedAt: new Date() }));
+  const seenSlugs = new Set();
+  return parsed.map((item, index) => {
+    const normalized = normalizeProduct(item, index);
+    if (seenSlugs.has(normalized.slug)) {
+      throw new Error(`Duplicate slug "${normalized.slug}" in seed file`);
+    }
+    seenSlugs.add(normalized.slug);
+    return normalized;
+  });
 }
 
 async function seed() {
@@ -56,13 +118,38 @@ async function seed() {
       return;
     }
 
-    const ops = products.map((product) => ({
-      updateOne: {
-        filter: { id: product.id },
-        update: { $set: product },
-        upsert: true,
-      },
-    }));
+    const existingDocs = await collection
+      .find({}, { projection: { id: 1, slug: 1, _id: 0 } })
+      .toArray();
+    const existingBySlug = new Map(existingDocs.map((d) => [d.slug, d.id]));
+    const usedIds = new Set(existingDocs.map((d) => d.id));
+    let nextId =
+      existingDocs.reduce(
+        (max, d) => (Number.isInteger(d.id) && d.id > max ? d.id : max),
+        0
+      ) + 1;
+
+    const ops = products.map((product) => {
+      let id = existingBySlug.get(product.slug);
+      if (id === undefined) {
+        const requestedId = Number(product.id);
+        if (Number.isInteger(requestedId) && requestedId > 0 && !usedIds.has(requestedId)) {
+          id = requestedId;
+        } else {
+          while (usedIds.has(nextId)) nextId++;
+          id = nextId++;
+        }
+        usedIds.add(id);
+      }
+
+      return {
+        updateOne: {
+          filter: { slug: product.slug },
+          update: { $set: { ...product, id } },
+          upsert: true,
+        },
+      };
+    });
 
     const result = await collection.bulkWrite(ops);
     console.log(
