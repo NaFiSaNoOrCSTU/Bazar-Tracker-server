@@ -222,6 +222,7 @@ function sanitizeMarkets(rawMarkets) {
     sanitized.push({
       market,
       division: String(m.division || "ঢাকা").trim(),
+      district: String(m.district || "").trim(),
       min,
       max,
     });
