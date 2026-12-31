@@ -1,7 +1,7 @@
 import "dotenv/config";
 import express from "express";
 import cors from "cors";
-import { MongoClient } from "mongodb";
+import { MongoClient, ObjectId } from "mongodb";
 import { createRemoteJWKSet, jwtVerify } from "jose";
 
 const app = express();
@@ -53,6 +53,8 @@ async function getDb() {
   if (!indexesEnsured) {
     const products = db.collection("products");
     const favourites = db.collection("favourites");
+    const alerts = db.collection("alerts");
+    const reports = db.collection("reports");
     try {
       await Promise.all([
         products.createIndex({ id: 1 }, { unique: true }),
@@ -60,6 +62,10 @@ async function getDb() {
         products.createIndex({ category: 1 }),
         favourites.createIndex({ userId: 1, productSlug: 1 }, { unique: true }),
         favourites.createIndex({ userId: 1 }),
+        alerts.createIndex({ userId: 1 }),
+        alerts.createIndex({ userId: 1, productSlug: 1 }),
+        reports.createIndex({ status: 1, createdAt: -1 }),
+        reports.createIndex({ productSlug: 1 }),
       ]);
       indexesEnsured = true;
     } catch (err) {
@@ -836,6 +842,348 @@ app.delete(
     }
   }
 );
+
+// GET /api/alerts — authenticated user's price alerts with live trigger status
+app.get("/api/alerts", verifyJWT, async (req, res, next) => {
+  try {
+    const userId = String(getUserId(req)).trim();
+    if (!userId) {
+      return res.status(401).json({ message: "Unauthorized: Missing user id" });
+    }
+
+    const db = await getDb();
+    const alertDocs = await db
+      .collection("alerts")
+      .find({ userId })
+      .sort({ createdAt: -1 })
+      .toArray();
+
+    if (alertDocs.length === 0) {
+      return res.json([]);
+    }
+
+    const slugs = [...new Set(alertDocs.map((a) => a.productSlug))];
+    const products = await db
+      .collection("products")
+      .find({ slug: { $in: slugs } }, { projection: { _id: 0 } })
+      .toArray();
+    const productBySlug = new Map(products.map((p) => [p.slug, p]));
+
+    const result = alertDocs
+      .map((a) => {
+        const product = productBySlug.get(a.productSlug);
+        if (!product) return null;
+        const triggered =
+          a.condition === "above"
+            ? product.today >= a.targetPrice
+            : product.today <= a.targetPrice;
+
+        return {
+          id: String(a._id),
+          productSlug: a.productSlug,
+          condition: a.condition,
+          targetPrice: a.targetPrice,
+          triggered,
+          createdAt: a.createdAt,
+          product,
+        };
+      })
+      .filter(Boolean);
+
+    res.json(result);
+  } catch (err) {
+    next(err);
+  }
+});
+
+// POST /api/alerts — create or update a target price alert
+app.post("/api/alerts", verifyJWT, async (req, res, next) => {
+  try {
+    const userId = String(getUserId(req)).trim();
+    if (!userId) {
+      return res.status(401).json({ message: "Unauthorized: Missing user id" });
+    }
+
+    const productSlug = String(req.body?.productSlug || "")
+      .trim()
+      .toLowerCase();
+    const condition = String(req.body?.condition || "below")
+      .trim()
+      .toLowerCase();
+    const targetPrice = Number(req.body?.targetPrice);
+
+    if (!productSlug || !SLUG_REGEX.test(productSlug)) {
+      return res
+        .status(400)
+        .json({ message: "Valid productSlug is required" });
+    }
+
+    if (condition !== "below" && condition !== "above") {
+      return res
+        .status(400)
+        .json({ message: 'condition must be "below" or "above"' });
+    }
+
+    if (!Number.isFinite(targetPrice) || targetPrice < 0) {
+      return res
+        .status(400)
+        .json({ message: "targetPrice must be a valid non-negative number" });
+    }
+
+    const db = await getDb();
+    const product = await db
+      .collection("products")
+      .findOne({ slug: productSlug }, { projection: { _id: 0, slug: 1, today: 1 } });
+
+    if (!product) {
+      return res.status(404).json({ message: "Product not found" });
+    }
+
+    const alertsCollection = db.collection("alerts");
+    const existing = await alertsCollection.findOne({
+      userId,
+      productSlug,
+      condition,
+    });
+
+    if (!existing) {
+      const count = await alertsCollection.countDocuments({ userId });
+      if (count >= 50) {
+        return res
+          .status(400)
+          .json({ message: "Maximum 50 price alerts per user" });
+      }
+    }
+
+    const now = new Date();
+    const result = await alertsCollection.findOneAndUpdate(
+      { userId, productSlug, condition },
+      {
+        $set: { targetPrice, updatedAt: now },
+        $setOnInsert: { userId, productSlug, condition, createdAt: now },
+      },
+      { upsert: true, returnDocument: "after" }
+    );
+
+    const triggered =
+      condition === "above"
+        ? product.today >= targetPrice
+        : product.today <= targetPrice;
+
+    res.status(existing ? 200 : 201).json({
+      id: String(result._id),
+      productSlug,
+      condition,
+      targetPrice,
+      triggered,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// DELETE /api/alerts/:id — delete an owned price alert
+app.delete("/api/alerts/:id", verifyJWT, async (req, res, next) => {
+  try {
+    const userId = String(getUserId(req)).trim();
+    if (!userId) {
+      return res.status(401).json({ message: "Unauthorized: Missing user id" });
+    }
+
+    const { id } = req.params;
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).json({ message: "Invalid alert id" });
+    }
+
+    const db = await getDb();
+    const result = await db
+      .collection("alerts")
+      .deleteOne({ _id: new ObjectId(id), userId });
+
+    if (result.deletedCount === 0) {
+      return res.status(404).json({ message: "Alert not found" });
+    }
+
+    res.json({ message: "Alert deleted", id });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// POST /api/reports — submit a wrong-price report (Authenticated users)
+app.post("/api/reports", verifyJWT, async (req, res, next) => {
+  try {
+    const userId = String(getUserId(req)).trim();
+    if (!userId) {
+      return res.status(401).json({ message: "Unauthorized: Missing user id" });
+    }
+
+    const productSlug = String(req.body?.productSlug || "")
+      .trim()
+      .toLowerCase();
+    const market = String(req.body?.market || "").trim().slice(0, 120);
+    const note = String(req.body?.note || "").trim().slice(0, 500);
+    const hasSuggested =
+      req.body?.suggestedPrice !== undefined &&
+      req.body?.suggestedPrice !== "" &&
+      req.body?.suggestedPrice !== null;
+    const suggestedPrice = hasSuggested ? Number(req.body.suggestedPrice) : null;
+
+    if (!productSlug || !SLUG_REGEX.test(productSlug)) {
+      return res
+        .status(400)
+        .json({ message: "Valid productSlug is required" });
+    }
+
+    if (
+      hasSuggested &&
+      (!Number.isFinite(suggestedPrice) || suggestedPrice < 0)
+    ) {
+      return res
+        .status(400)
+        .json({ message: "suggestedPrice must be a valid non-negative number" });
+    }
+
+    if (!hasSuggested && !note) {
+      return res.status(400).json({
+        message: "Provide either a suggested price or a short note",
+      });
+    }
+
+    const db = await getDb();
+    const product = await db
+      .collection("products")
+      .findOne(
+        { slug: productSlug },
+        { projection: { _id: 0, slug: 1, nameBn: 1, today: 1, unit: 1 } }
+      );
+
+    if (!product) {
+      return res.status(404).json({ message: "Product not found" });
+    }
+
+    const now = new Date();
+    const doc = {
+      userId,
+      userName: String(req.user?.name || "User").trim().slice(0, 120),
+      userEmail: String(req.user?.email || "").trim().slice(0, 160),
+      productSlug: product.slug,
+      productNameBn: product.nameBn,
+      currentPrice: product.today,
+      unit: product.unit || "kg",
+      market,
+      suggestedPrice,
+      note,
+      status: "pending",
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    const result = await db.collection("reports").insertOne(doc);
+    const { _id, ...responseDoc } = doc;
+    res.status(201).json({ id: String(result.insertedId), ...responseDoc });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// GET /api/reports — list wrong-price reports (Admin only)
+app.get("/api/reports", verifyJWT, verifyAdmin, async (req, res, next) => {
+  try {
+    const status = String(req.query.status || "").trim().toLowerCase();
+    const filter = {};
+    if (status === "pending" || status === "resolved" || status === "dismissed") {
+      filter.status = status;
+    }
+
+    const db = await getDb();
+    const docs = await db
+      .collection("reports")
+      .find(filter)
+      .sort({ createdAt: -1 })
+      .limit(200)
+      .toArray();
+
+    res.json(
+      docs.map(({ _id, ...rest }) => ({
+        id: String(_id),
+        ...rest,
+      }))
+    );
+  } catch (err) {
+    next(err);
+  }
+});
+
+// PATCH /api/reports/:id — update report status (Admin only)
+app.patch("/api/reports/:id", verifyJWT, verifyAdmin, async (req, res, next) => {
+  try {
+    const { id } = req.params;
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).json({ message: "Invalid report id" });
+    }
+
+    const status = String(req.body?.status || "").trim().toLowerCase();
+    if (status !== "pending" && status !== "resolved" && status !== "dismissed") {
+      return res.status(400).json({
+        message: 'status must be "pending", "resolved", or "dismissed"',
+      });
+    }
+
+    const now = new Date();
+    const update = {
+      status,
+      updatedAt: now,
+      ...(status === "pending"
+        ? { resolvedAt: null, resolvedBy: "" }
+        : {
+            resolvedAt: now,
+            resolvedBy: String(req.user?.email || req.user?.name || "admin"),
+          }),
+    };
+
+    const db = await getDb();
+    const updated = await db
+      .collection("reports")
+      .findOneAndUpdate(
+        { _id: new ObjectId(id) },
+        { $set: update },
+        { returnDocument: "after" }
+      );
+
+    if (!updated) {
+      return res.status(404).json({ message: "Report not found" });
+    }
+
+    const { _id, ...rest } = updated;
+    res.json({ id: String(_id), ...rest });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// DELETE /api/reports/:id — delete a report (Admin only)
+app.delete("/api/reports/:id", verifyJWT, verifyAdmin, async (req, res, next) => {
+  try {
+    const { id } = req.params;
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).json({ message: "Invalid report id" });
+    }
+
+    const db = await getDb();
+    const result = await db
+      .collection("reports")
+      .deleteOne({ _id: new ObjectId(id) });
+
+    if (result.deletedCount === 0) {
+      return res.status(404).json({ message: "Report not found" });
+    }
+
+    res.json({ message: "Report deleted", id });
+  } catch (err) {
+    next(err);
+  }
+});
 
 // 404 handler for unknown routes
 app.use((_req, res) => {
