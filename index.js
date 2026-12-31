@@ -52,11 +52,14 @@ async function getDb() {
 
   if (!indexesEnsured) {
     const products = db.collection("products");
+    const favourites = db.collection("favourites");
     try {
       await Promise.all([
         products.createIndex({ id: 1 }, { unique: true }),
         products.createIndex({ slug: 1 }, { unique: true }),
         products.createIndex({ category: 1 }),
+        favourites.createIndex({ userId: 1, productSlug: 1 }, { unique: true }),
+        favourites.createIndex({ userId: 1 }),
       ]);
       indexesEnsured = true;
     } catch (err) {
@@ -703,6 +706,131 @@ app.delete(
       }
 
       res.json({ message: "Product deleted", product: result });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+function getUserId(req) {
+  return req.user?.id || req.user?.sub || "";
+}
+
+// GET /api/favourites — authenticated user's saved products
+app.get("/api/favourites", verifyJWT, async (req, res, next) => {
+  try {
+    const userId = String(getUserId(req)).trim();
+    if (!userId) {
+      return res.status(401).json({ message: "Unauthorized: Missing user id" });
+    }
+
+    const db = await getDb();
+    const favs = await db
+      .collection("favourites")
+      .find({ userId }, { projection: { _id: 0 } })
+      .sort({ createdAt: -1 })
+      .toArray();
+
+    if (favs.length === 0) {
+      return res.json([]);
+    }
+
+    const slugs = favs.map((f) => f.productSlug);
+    const products = await db
+      .collection("products")
+      .find({ slug: { $in: slugs } }, { projection: { _id: 0 } })
+      .toArray();
+    const productBySlug = new Map(products.map((p) => [p.slug, p]));
+
+    const result = favs
+      .map((f) => {
+        const product = productBySlug.get(f.productSlug);
+        if (!product) return null;
+        return {
+          productSlug: f.productSlug,
+          savedAt: f.createdAt,
+          product,
+        };
+      })
+      .filter(Boolean);
+
+    res.json(result);
+  } catch (err) {
+    next(err);
+  }
+});
+
+// POST /api/favourites — save a product for authenticated user
+app.post("/api/favourites", verifyJWT, async (req, res, next) => {
+  try {
+    const userId = String(getUserId(req)).trim();
+    if (!userId) {
+      return res.status(401).json({ message: "Unauthorized: Missing user id" });
+    }
+
+    const productSlug = String(req.body?.productSlug || req.body?.slug || "")
+      .trim()
+      .toLowerCase();
+
+    if (!productSlug || !SLUG_REGEX.test(productSlug)) {
+      return res
+        .status(400)
+        .json({ message: "Valid productSlug is required" });
+    }
+
+    const db = await getDb();
+    const product = await db
+      .collection("products")
+      .findOne({ slug: productSlug }, { projection: { _id: 0, slug: 1 } });
+
+    if (!product) {
+      return res.status(404).json({ message: "Product not found" });
+    }
+
+    const now = new Date();
+    const result = await db.collection("favourites").updateOne(
+      { userId, productSlug },
+      { $setOnInsert: { userId, productSlug, createdAt: now } },
+      { upsert: true }
+    );
+
+    const created = result.upsertedCount > 0;
+    res.status(created ? 201 : 200).json({
+      message: created ? "Added to favourites" : "Already in favourites",
+      productSlug,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// DELETE /api/favourites/:productSlug — remove a saved product
+app.delete(
+  "/api/favourites/:productSlug",
+  verifyJWT,
+  async (req, res, next) => {
+    try {
+      const userId = String(getUserId(req)).trim();
+      if (!userId) {
+        return res
+          .status(401)
+          .json({ message: "Unauthorized: Missing user id" });
+      }
+
+      const productSlug = decodeURIComponent(req.params.productSlug)
+        .trim()
+        .toLowerCase();
+
+      const db = await getDb();
+      const result = await db
+        .collection("favourites")
+        .deleteOne({ userId, productSlug });
+
+      if (result.deletedCount === 0) {
+        return res.status(404).json({ message: "Favourite not found" });
+      }
+
+      res.json({ message: "Removed from favourites", productSlug });
     } catch (err) {
       next(err);
     }
