@@ -162,6 +162,38 @@ function computeChange(today, yesterday) {
 }
 
 const SLUG_REGEX = /^[a-z0-9]+(?:[-_][a-z0-9]+)*$/;
+const DATE_KEY_REGEX = /^\d{4}-\d{2}-\d{2}$/;
+
+function getTodayDateKey() {
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Dhaka",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(new Date());
+}
+
+function updatePriceHistory(rawHistory, todayPrice) {
+  const byDate = new Map();
+
+  if (Array.isArray(rawHistory)) {
+    for (const entry of rawHistory) {
+      if (!entry || typeof entry !== "object") continue;
+      const date = String(entry.date || "").trim();
+      const price = Number(entry.price);
+      if (DATE_KEY_REGEX.test(date) && Number.isFinite(price) && price >= 0) {
+        byDate.set(date, price);
+      }
+    }
+  }
+
+  byDate.set(getTodayDateKey(), todayPrice);
+
+  return [...byDate.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .slice(-30)
+    .map(([date, price]) => ({ date, price }));
+}
 
 function isSafeImageValue(value) {
   if (!value) return true;
@@ -305,6 +337,12 @@ function buildProductPayload(input, existing = null) {
       input.markets !== undefined
         ? sanitizeMarkets(input.markets)
         : existing?.markets || [],
+    priceHistory: updatePriceHistory(
+      input.priceHistory !== undefined
+        ? input.priceHistory
+        : existing?.priceHistory,
+      today
+    ),
     updatedAt: new Date(),
   };
 
